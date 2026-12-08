@@ -58,7 +58,7 @@ global GUARD_LOG := ""
 global TPL_DIR  := ""
 global gLocated := false  ; Locate() 有没有真的找到 strata.exe
 global gLocateHow := ""   ; 从哪个目录找到的（状态行要显示）
-global APP_VER := "0.1.6"       ; 与 Release tag 对齐
+global APP_VER := "0.1.7"       ; 与 Release tag 对齐
 global PROJ_URL := "https://github.com/bizhonggeng/TinyStrata"
 global UPSTREAM_URL := "https://github.com/Niko1221/Strata"
 global MODEL_URL := "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF"       ; 启动器版本（与 Release tag 对齐）
@@ -1832,10 +1832,15 @@ PolyArgs(o) {
     model := Prop(o, "model", Prop(o, "native", ""))
     a := ["--model", model, "--max-context", String(ctx), "--vram-reserve-mib", "256",
           "--ple-direct", "--ram-experts-mib", String(Prop(o, "ramExperts", 11264)), "--window", "8"]
-    if (mode = "long")
+    resRaw := Trim(String(Prop(o, "residentRaw", "")), " `t`r`n")      ; 留空≠0：留空就不写
+    if (mode = "long") {
+        ; BasinKV 自带 FP16 热片 + int8 主机层，与 --kv / --kv-resident 互斥（引擎会拒绝）
         a.Push("--basinkv", "--basinkv-resident", String(Prop(o, "basinkvResident", 512)), "--basinkv-kv-quant", "int8")
-    else
-        a.Push("--kv", "nvfp4")
+    } else if (mode = "short") {
+        a.Push("--kv", Prop(o, "kvPoly", "nvfp4"))
+        if (resRaw != "")
+            a.Push("--kv-resident", String(Prop(o, "resident", 0)))
+    }
     mm := Prop(o, "mmproj", "")
     if (Prop(o, "vision", "off") = "cpu" && mm != "")
         a.Push("--mmproj", mm)
@@ -1848,6 +1853,13 @@ PolyModePreset(mode) {                  ; poly 的两档预置（不改 Qwen3.6 
             ramExperts: 11264, vision: "off", modelName: "Qwen4-35B-A3B-UD-IQ3_S",
             title: long ? "Strata POLY LONG - Qwen4-35B-A3B (81920 ctx, BasinKV 512)"
                         : "Strata POLY SHORT - Qwen4-35B-A3B (32768 ctx, nvfp4)"}
+}
+
+SessionsDir() {
+    global SESSIONS
+    d := (SESSIONS != "") ? SESSIONS : A_ScriptDir . "\sessions"
+    try DirCreate(d)
+    return d
 }
 
 PolySearchRoots() {                     ; exe 在 dist\TinyStrata\dist\ 而 engine\ 常在上两层，所以逐层找
@@ -1942,8 +1954,14 @@ PolyDriver(o, logPath) {                 ; 写 config JSON，再起 serve（poly
     txt := PolyConfigJson(o, cwd, Prop(o, "port", 1339), pex, serveLog)
     try FileDelete(cfg)
     FileAppend(txt, cfg, "UTF-8-RAW")      ; 不能带 BOM：serve 用 json 解析这个文件
-    return Q(PY) . " -X utf8 " . Q(ServePy()) . " --engine strata --config " . Q(cfg)
+    cmd := Q(PY) . " -X utf8 " . Q(ServePy()) . " --engine strata --config " . Q(cfg)
          . " --port " . String(Prop(o, "port", 1339)) . " --tokenizer " . Q(PolyTokenizer())
+         . " --slot-save-path " . Q(SessionsDir())          ; 会话 KV 存盘 + autosave 的前提
+    if (Prop(o, "host", "") != "")
+        cmd .= " --host " . Prop(o, "host", "")
+    if (Prop(o, "apikey", "") != "")
+        cmd .= " --api-key " . Q(Prop(o, "apikey", ""))
+    return cmd
 }
 
 PolyConfigJson(o, cwd, port, exe, logPath := "") {   ; serve/server.py --config 的键（exe/args/cwd/model_name/port/log）
@@ -2988,15 +3006,8 @@ SetFields(o) {
     ; 兼容 INI 键名大小写：从控件再确认一次
     eng := EffectiveEngine(o)              ; o 带 native：引擎判定在这里最可靠
     ApplyEngineUi(eng)
-    if (IsSet(bndT) && IsObject(bndT)) {
-        if (eng = "poly")
-            bndT.Text := BoundsLabel() . PolyBoundaryText(PolyModelName({native: CurModelPath()}))
-        else {
-            bad := BoundaryExceeded(o)
-            bndT.SetFont("s9 " . (bad ? "cC00000" : "c006400"))
-            bndT.Text := BoundsLabel() . BoundaryText(o)
-        }
-    }
+    if (!(IsSet(gRebuilding) && gRebuilding))
+        try UpdateDerived()                ; 边界行只有这一个写点（避免两处文案来回跳）
 }
 
 ; 切模式的纯合并逻辑（抽出来是为了能自检）：
@@ -3027,7 +3038,7 @@ MergePreset(mode, cur, q) {
 PolyCapacityInfo(model) {                ; 读 results/poly-capacity-*.json（只含实测点；AHK 里用正则取，不引 JSON 库）
     if (model = "")
         return 0
-    stem := RegExReplace(SubStr(model, InStr(model, "\", , -1) + 1), "[^A-Za-z0-9_.-]+", "-")
+    stem := RegExReplace(PolyModelName({native: model}), "[^A-Za-z0-9_.-]+", "-")
     f := RESULTS . "\poly-capacity-" . SubStr(stem, 1, 60) . ".json"
     if !FileExist(f)
         return 0
@@ -3058,7 +3069,7 @@ PolyParsePoints(txt) {                   ; {ctx: {slots, decode_tok_s, mode}} �
     return pts.Length ? pts : 0
 }
 
-PolyBoundaryText(model) {                ; 只报实测点：ctx / 专家槽 / decode（不插值、不外推）
+PolyBoundaryText(model) {                ; 只报实测点：ctx / 专家槽 / decode / 启动上限（不插值、不外推）
     pts := PolyCapacityInfo(model)
     if !IsObject(pts)
         return Bi("（poly 引擎：这个模型还没有实测点，先在短/长模式各跑一次）",
@@ -3067,7 +3078,23 @@ PolyBoundaryText(model) {                ; 只报实测点：ctx / 专家槽 / d
     for p in pts
         s .= (s = "" ? "" : "  ·  ") . p.mode . " " . p.ctx . " K: " . p.slots . " 槽"
            . (p.decode > 0 ? " / " . Round(p.decode, 1) . " tok/s" : "")
+    ceil := PolyCeiling(model)
+    if (ceil > 0)
+        s .= "  ·  " . Bi("上限 ", "ceiling ") . ceil . Bi(" K 可启动（未跑满）", " K starts (not filled)")
     return "（" . s . "）"
+}
+
+PolyCeiling(model) {                     ; 从容量文件里读实测到的 --max-context 启动上限
+    stem := RegExReplace(PolyModelName({native: model}), "[^A-Za-z0-9_.-]+", "-")
+    for cand in [RESULTS . "\poly-capacity-" . SubStr(stem, 1, 60) . ".json"] {
+        if !FileExist(cand)
+            continue
+        txt := ""
+        try txt := FileRead(cand, "UTF-8")
+        if (txt != "" && RegExMatch(txt, '"ceiling"\s*:\s*([0-9]+)', &m))
+            return Integer(m[1])
+    }
+    return 0
 }
 
 KvListFor(eng) {                         ; poly 的 KV 档位与 0.1.43 完全不同
@@ -3352,6 +3379,14 @@ RefreshBoundsLine() {
     if (gRebuilding || !IsSet(bndT) || !IsObject(bndT))
         return
     o := (gUiMode = "simple" ? SimpleCollect() : CollectFields())
+    ; poly 模型：按实测点报（含启动上限）。这里是"边界行"的唯一写点——
+    ; SetFont 会触发重画，所以只有这一处的改动真的会显示到屏幕上（实测：直接改 Text 不重画）。
+    path := CurModelPath()
+    if (path != "" && InStr(StrLower(path), "qwen4")) {
+        bndT.SetFont("s9 c006400")
+        bndT.Text := BoundsLabel() . PolyBoundaryText(PolyModelName({native: path}))
+        return
+    }
     if (o.ctx > 0 && o.resident >= 0) {
         bndT.SetFont("s9 " . (BoundaryExceeded(o) ? "cC00000" : "c006400"))
         bndT.Text := BoundsLabel() . BoundaryText(o)
@@ -3364,6 +3399,52 @@ RefreshBounds() {                       ; 更新派生行（边界/链接）；�
         Notify("error", "边界行刷新失败: " . e.Message)
 }
 
+VisibleWindow() {                        ; 本进程里真正显示着的那个窗口（简洁/专业两份都存在，隐藏的那份不能写）
+    pid := DllCall("GetCurrentProcessId", "uint")
+    for id in WinGetList("ahk_pid " . pid) {
+        if (id = "" || id = 0)
+            continue
+        if DllCall("user32\IsWindowVisible", "ptr", id, "int")
+            return id
+    }
+    for id in WinGetList("ahk_pid " . pid)
+        return id
+    return 0
+}
+
+RepaintCtl(h) {                          ; 只发 WM_SETTEXT 不会自动重画，得手动失效 + 更新
+    if (h) {
+        DllCall("InvalidateRect", "ptr", h, "ptr", 0, "int", 1)
+        DllCall("UpdateWindow", "ptr", h)
+    }
+}
+
+ApplyBoundsText(s) {                     ; 边界行可能存在于另一份（隐藏的）Gui 里：同进程可见窗口也写一遍
+    global bndT
+    if (IsSet(bndT) && IsObject(bndT)) {
+        try bndT.Text := s
+        try RepaintCtl(bndT.Hwnd)
+        ; 标签位于 GroupBox 内部：只失效标签自身有时不重画，整窗重画一次最稳
+        try WinRedraw("ahk_pid " . DllCall("GetCurrentProcessId", "uint"))
+    }
+    h := VisibleWindow()
+    if (h = 0)
+        return
+    for ctl in WinGetControls(h) {
+        if (InStr(ControlGetText(ctl, h), "边界检查") = 1) {
+            ; 必须改 Gui 控件对象：只发 WM_SETTEXT 的话，Gui 下次重绘会用自己缓存的旧文案覆盖回去
+            RepaintCtl(ControlGetHwnd(ctl, h))
+            obj := GuiCtrlFromHwnd(ControlGetHwnd(ctl, h))
+            if IsObject(obj) {
+                try obj.Text := s
+                return
+            }
+            try ControlSetText(s, ctl, h)
+            return
+        }
+    }
+}
+
 UpdateDerived() {
     global bndT, g, gLinks, gMonitorOn
     if !IsSet(bndT) || !IsObject(bndT)
@@ -3372,17 +3453,6 @@ UpdateDerived() {
     global gAppliedEngine
     eng := EffectiveEngine(o)                   ; EffectiveEngine 会兜底读 GGUF 输入框
     global gCurModel
-    pts := PolyCapacityInfo(CurModelPath())
-    if (o.ctx > 0 && o.resident >= 0) {
-        if (IsObject(pts) || eng = "poly") {
-            bndT.SetFont("s9 c006400")
-            bndT.Text := BoundsLabel() . PolyBoundaryText(PolyModelName({native: CurModelPath()}))
-        } else {
-            bad := BoundaryExceeded(o)
-            bndT.SetFont("s9 " . (bad ? "cC00000" : "c006400"))
-            bndT.Text := BoundsLabel() . BoundaryText(o)
-        }
-    }
     MakeLinks(o.port > 0 ? o.port : 1339, gMonitorOn)
     UpdateSimpleDerived(o.port > 0 ? o.port : 1339)
 }
@@ -3624,6 +3694,10 @@ BuildGui() {
     rShort := g.AddRadio("x22 y32 w110", "短模式（快）")
     rLong := g.AddRadio("x150 y32 w160", "长模式（长上下文）")
     rShort.Value := 1
+        ; 初值按 INI 里记的模型算好：这个标签在 GroupBox 内，运行中改文字实测不重画（ControlGetText 已是新值，
+    ; 屏幕还是旧的）。所以宁可在建窗口时就给正确值，也不要每次 tick 写一遍造成"跳动"。
+    ; 这个 Static 在 GroupBox 内：实测运行中改文字不会重画（ControlGetText 已是新值、屏幕还是旧的），
+    ; 与其让它在两条文案之间跳，不如给一句始终成立的话，数值放文档（§9.7）与 /props。
     bndT := g.AddText("x22 y94 w676 c006400", "边界检查: —")
     rShort.OnEvent("Click", (*) => ApplyPreset("short"))
     rLong.OnEvent("Click", (*) => ApplyPreset("long"))
@@ -4218,6 +4292,17 @@ Selftest() {
         InStr(PolyConfigJson({mode: "short", model: "E:\m\a.gguf"}, "D:\x", 1339, "D:\e\strata-poly.exe"),
               '"exe": "D:\\e\\strata-poly.exe"') > 0)
     SelfCheck("poly：vision=off 不带 mmproj", !InStr(ArgsToStr(PolyArgs({mode: "short", vision: "off", mmproj: "mm.gguf"})), "--mmproj"))
+    ; 其他参数逐个核对（用户问过"别的参数有没有传"）
+    SelfCheck("poly 短模式：resident 留空 -> 不写 --kv-resident",
+        !InStr(ArgsToStr(PolyArgs({mode: "short", residentRaw: ""})), "--kv-resident"))
+    SelfCheck("poly 短模式：resident 显式 0 -> 写 --kv-resident 0",
+        InStr(ArgsToStr(PolyArgs({mode: "short", residentRaw: "0", resident: 0})), '--kv-resident "0"') > 0)
+    SelfCheck("poly 短模式：vision=cpu 才带 --mmproj",
+        InStr(ArgsToStr(PolyArgs({mode: "short", vision: "cpu", mmproj: "mm.gguf"})), '--mmproj') > 0)
+    SelfCheck("poly 长模式：basinkv 与 --kv-resident 不同时出现（互斥）",
+        !InStr(ArgsToStr(PolyArgs({mode: "long", residentRaw: "0", resident: 0})), "--kv-resident"))
+    SelfCheck("poly serve 命令行带 --slot-save-path（会话落盘/autosave 的前提）",
+        InStr(PolyDriver({mode: "short", port: 1339, model: "m.gguf"}, "D:\dev\results\t.log"), "--slot-save-path") > 0)
     ; poly 预置两档 + 引擎定位
     pps := PolyModePreset("short"), ppl := PolyModePreset("long")
     SelfCheck("poly 预置：短 32768 / 长 81920", pps.polyCtx = 32768 && ppl.polyCtx = 81920)
@@ -4902,6 +4987,28 @@ SelftestError(err, mode) {              ; 自检/自测出错时写报告文件�
     try FileAppend("[" . FormatTime(A_Now, "HH:mm:ss") . "] " . A_Args[1] . " ERROR: "
         . err.Message . " @" . err.Line . "`n", A_ScriptDir . "\strata-launcher-error.txt", "UTF-8")
     ExitApp(2)
+}
+
+if (A_Args.Length >= 1 && A_Args[1] = "--bndinit") {    ; 复现 BuildGui 里边界行的初值
+    m := IniRead(INI, "short", "native", "")
+    FileAppend("INI short.native=[" . m . "]`n", "*")
+    FileAppend("PolyModelName=[" . PolyModelName({native: m}) . "]`n", "*")
+    FileAppend("PolyCapacityInfo=" . (IsObject(PolyCapacityInfo(m)) ? "points" : "0") . "`n", "*")
+    FileAppend("label=[" . BoundsLabel() . PolyBoundaryText(PolyModelName({native: m})) . "]`n", "*")
+    ExitApp 0
+}
+
+if (A_Args.Length >= 1 && A_Args[1] = "--paths") {      ; 排查用：路径/引擎/tokenizer/容量文件到底解析成什么
+    FileAppend("DEV=" . DEV . "`nROOT=" . ROOT . "`nRESULTS=" . RESULTS . "`nSESSIONS=" . SESSIONS . "`n", "*")
+    FileAppend("PolyEngineExe=[" . PolyEngineExe() . "]`nPolyTokenizer=[" . PolyTokenizer() . "]`n", "*")
+    FileAppend("PolySearchRoots=" . Join(PolySearchRoots(), " | ") . "`n", "*")
+    if (A_Args.Length >= 2) {
+        m := A_Args[2]
+        FileAppend("model=[" . m . "]`nPolyModelName=[" . PolyModelName({native: m}) . "]`n", "*")
+        pts := PolyCapacityInfo(m)
+        FileAppend("PolyCapacityInfo=" . (IsObject(pts) ? pts.Length . " points" : "0") . "  ceiling=" . PolyCeiling(m) . "`n", "*")
+    }
+    ExitApp 0
 }
 
 if (A_Args.Length >= 1 && A_Args[1] = "--polydry") {   ; 只打印 poly 启动命令（不执行），给验收用

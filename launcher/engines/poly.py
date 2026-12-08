@@ -148,8 +148,15 @@ def capacity_read(results: Path | str, model: str) -> dict:
         return {}
 
 
-def capacity_record(results: Path | str, model: str, *, ctx: int, mode: str, observed: dict) -> dict:
-    """Store one measured point; only measured numbers go in."""
+def capacity_record(results: Path | str, model: str, *, ctx: int, mode: str, observed: dict,
+                    ceiling: int | None = None, ceiling_note: str = "") -> dict:
+    """Store one measured point; only measured numbers go in.
+
+    `ceiling` is the largest --max-context that actually started (measured by
+    starting the engine and reading "ready for requests (context N)").  It is a
+    startup ceiling, not a promise that N tokens will fit in RAM at runtime —
+    hence `ceiling_note`.
+    """
     data = capacity_read(results, model)
     if "points" not in data:
         data["points"] = {}
@@ -158,6 +165,9 @@ def capacity_record(results: Path | str, model: str, *, ctx: int, mode: str, obs
         if observed.get(key) is not None:
             point[key] = observed[key]
     data["points"][str(int(ctx))] = point
+    if ceiling is not None:
+        data["ceiling"] = int(ceiling)
+        data["ceiling_note"] = ceiling_note or "startup only: measured by launching the engine"
     p = capacity_file(results, model)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
