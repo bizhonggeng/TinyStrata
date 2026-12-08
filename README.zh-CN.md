@@ -11,7 +11,7 @@
 | 组件 | 说明 |
 |---|---|
 | `strata.exe` | Strata 0.1.43 + 10 个补丁（§5）。64,747,008 B，`sha256 8b01900e…` |
-| `TinyStrata-Launcher.exe` | 图形启动器：选 GGUF、点启动。1,504,768 B，**不加 UPX 壳** |
+| `TinyStrata-Launcher.exe` | 图形启动器：选 GGUF、点启动。1,514,496 B，**不加 UPX 壳** |
 | `strata/ctl/` | 中间层：参数派生、显存上限/建议 ctx、预检机器码、日志解析 |
 | `patches/` | 上述 10 个补丁，`git am` 可直接打 |
 
@@ -58,7 +58,7 @@ CUDA 12.8、屏幕 1920×1080 @125%。
 | 本机这模型+这卡的 ctx 上限 | 109,568 | 启动器边界行，来自 `serve/prepare.py` |
 | 建议 ctx（保 ~400 槽） | 16,384 | 同一行的 `ctx_suggested` |
 | 每槽专家缓存 | 1.229 MiB | 12.0 GiB 专家 ÷ 10,240 槽 |
-| 启动器自检 | 180 项全过 | `TinyStrata-Launcher.exe --selftest` |
+| 启动器自检 | 200 项全过 | `TinyStrata-Launcher.exe --selftest` |
 
 ## 3. 环境要求
 

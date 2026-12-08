@@ -58,7 +58,7 @@ global GUARD_LOG := ""
 global TPL_DIR  := ""
 global gLocated := false  ; Locate() 有没有真的找到 strata.exe
 global gLocateHow := ""   ; 从哪个目录找到的（状态行要显示）
-global APP_VER := "0.1.4"       ; 与 Release tag 对齐
+global APP_VER := "0.1.5"       ; 与 Release tag 对齐
 global PROJ_URL := "https://github.com/bizhonggeng/TinyStrata"
 global UPSTREAM_URL := "https://github.com/Niko1221/Strata"
 global MODEL_URL := "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF"       ; 启动器版本（与 Release tag 对齐）
@@ -113,6 +113,8 @@ global S_BASE_H := 26
 ; 下拉框允许的取值（AHK v2.0.19 里 DropDownList 的 .Value 是"下标"不是文本，
 ; 所以：设置用 .Text，读取用 .Text；.Value 只在 Radio/CheckBox 上用 0/1）
 global KV_LIST := ["k8v4", "q4_0", "int8", "fp16"]
+; poly(qwen4exp) 只认这三种；k8v4/int8/int8k/fp8 在它那里是别的架构（实测 unknown format）
+global POLY_KV_LIST := ["nvfp4", "q8_0", "fp16"]
 
 ; MTP 选项按模式：短模式 = gpu（专家在显存）/ off；长模式 = cpu（专家在主机内存，省 312 MiB）/ off
 global TPL_DIR := ""   ; chat 模板默认目录（Locate() 里按 HOME\templates 定）
@@ -270,13 +272,6 @@ FindEnginesDeep(dir, depth, maxDepth, deadline) {
         out := MergeUniq(out, FindEnginesDeep(sub, depth + 1, maxDepth, deadline))
     }
     return out
-}
-
-HasVal(arr, v) {
-    for x in arr
-        if (x = v)
-            return true
-    return false
 }
 
 MergeUniq(a, b) {
@@ -1822,6 +1817,115 @@ BuildArgs(o, addCheck) {
     return a
 }
 
+; ── poly 引擎（Qwen4 / strata-poly）参数与配置 ───────────────────────────────
+; 与 strata/ctl/engines/poly.py 同一契约（那边有 26 条单测）。本机实测（2026-12-08）：
+;   短 32K  --kv nvfp4                                    prefill 746 / decode 47.6 / 39 槽
+;   长 81K  --basinkv --basinkv-resident 512 --basinkv-kv-quant int8   prefill 539 / decode 42.8 / 22 槽
+; --basinkv 与 --kv 互斥（引擎会拒绝）；DFlash2 在 4 GB 装不下（0.74 GiB 体 + 1.0 GiB 头）。
+
+PolyArgs(o) {
+    o := Normalize(o)
+    mode := Prop(o, "mode", "short")
+    ctx := Prop(o, "polyCtx", mode = "long" ? 81920 : 32768)   ; 不吃 Normalize 的 ctx 默认值
+    model := Prop(o, "model", Prop(o, "native", ""))
+    a := ["--model", model, "--max-context", String(ctx), "--vram-reserve-mib", "256",
+          "--ple-direct", "--ram-experts-mib", String(Prop(o, "ramExperts", 11264)), "--window", "8"]
+    if (mode = "long")
+        a.Push("--basinkv", "--basinkv-resident", String(Prop(o, "basinkvResident", 512)), "--basinkv-kv-quant", "int8")
+    else
+        a.Push("--kv", "nvfp4")
+    mm := Prop(o, "mmproj", "")
+    if (Prop(o, "vision", "off") = "cpu" && mm != "")
+        a.Push("--mmproj", mm)
+    return a
+}
+
+PolyModePreset(mode) {                  ; poly 的两档预置（不改 Qwen3.6 的 ModePreset）
+    long := (mode = "long")
+    return {mode: long ? "long" : "short", polyCtx: long ? 81920 : 32768, basinkvResident: 512,
+            ramExperts: 11264, vision: "off", modelName: "Qwen4-35B-A3B-UD-IQ3_S",
+            title: long ? "Strata POLY LONG - Qwen4-35B-A3B (81920 ctx, BasinKV 512)"
+                        : "Strata POLY SHORT - Qwen4-35B-A3B (32768 ctx, nvfp4)"}
+}
+
+PolyEngineExe() {                        ; 便携包 ./engine/strata-poly.exe，其次 poly 子目录 / 环境变量
+    for c in [A_ScriptDir . "\engine\strata-poly.exe", A_ScriptDir . "\engine\poly\strata-poly.exe",
+              EnvGet("STRATA_POLY_EXE")]
+        if (c != "" && FileExist(c))
+            return c
+    return ""
+}
+
+PolyModelName(o) {                       ; 服务层的 model 名：GGUF 文件名去掉分片后缀（Normalize 会丢 modelName）
+    p := Prop(o, "native", "")
+    if (p = "")
+        return Prop(o, "modelName", "model")
+    n := SubStr(p, InStr(p, "\", , -1) + 1)
+    n := RegExReplace(n, "(?i)\.gguf$", "")
+    return RegExReplace(n, "(?i)-\d{5}-of-\d{5}$", "")
+}
+
+EffectiveEngine(o) {                    ; 引擎判定：GGUF 名里带 qwen4 → poly（INI 的 engine= 可覆盖）
+    o := IsObject(o) ? o : {}
+    eng := Trim(String(Prop(o, "engine", "")), " `t")
+    if (eng = "poly" || eng = "strata")
+        return eng
+    p := Prop(o, "native", "")
+    if (p != "" && InStr(StrLower(p), "qwen4"))
+        return "poly"
+    return "strata"
+}
+
+ServePy() {                              ; poly 用我们打过补丁的 serve 层（支持 --tokenizer / --engine strata）
+    for c in [A_ScriptDir . "\serve\server.py", SERVER_PY]
+        if (c != "" && FileExist(c))
+            return c
+    return ""
+}
+
+PolyTokenizer() {                        ; poly 要 pack 形态的 tokenizer（Qwen4 与 Qwen3.6 同词表：vocab.json 5,737,005 B）
+    for c in [A_ScriptDir . "\engine\tokenizer", A_ScriptDir . "\tokenizer", EnvGet("STRATA_TOKENIZER")]
+        if (c != "" && FileExist(c . "\vocab.json"))
+            return c
+    Loop Files, A_ScriptDir . "\packs\*\tokenizer\vocab.json"    ; 检出布局：packs/<名字>/tokenizer
+        return A_ScriptDir . "\packs\" . SubStr(A_LoopFileDir, InStr(A_LoopFileDir, "\packs\") + 7)
+    return ""
+}
+
+PolyDriver(o, logPath) {                 ; 写 config JSON，再起 serve（poly 直吃 GGUF，不需要 pack）
+    cfg := RESULTS . "\poly-run-" . Prop(o, "mode", "short") . ".json"
+    try DirCreate(RESULTS)
+    pex := PolyEngineExe()
+    cwd := (pex != "") ? A_ScriptDir . "\" . "" : A_ScriptDir
+    ; cwd 用引擎所在目录：poly 依赖同目录的 CUDA 13 DLL，换目录会找不到
+    if (pex != "")
+        cwd := SubStr(pex, 1, InStr(pex, "\", , -1) - 1)
+    txt := PolyConfigJson(o, cwd, Prop(o, "port", 1339), pex, logPath)
+    try FileDelete(cfg)
+    FileAppend(txt, cfg, "UTF-8-RAW")      ; 不能带 BOM：serve 用 json 解析这个文件
+    return Q(PY) . " -X utf8 " . Q(ServePy()) . " --engine strata --config " . Q(cfg)
+         . " --port " . String(Prop(o, "port", 1339)) . " --tokenizer " . Q(PolyTokenizer())
+}
+
+PolyConfigJson(o, cwd, port, exe, logPath := "") {   ; serve/server.py --config 的键（exe/args/cwd/model_name/port/log）
+    o := Normalize(o)
+    s := "{" . JQ("exe") . ": " . JQ(exe) . ", " . JQ("args") . ": ["
+    for i, v in PolyArgs(o)
+        s .= (i = 1 ? "" : ", ") . JQ(v)
+    s .= "], " . JQ("cwd") . ": " . JQ(cwd) . ", " . JQ("model_name") . ": " . JQ(PolyModelName(o))
+      . ", " . JQ("port") . ": " . String(port) . ", " . JQ("log") . ": " . JQ(logPath != "" ? logPath : Prop(o, "log", "results/strata-poly.log")) . "}"
+    return s
+}
+
+JQ(s) {                                  ; JSON 字符串字面量（AHK v2 里 " 要写成 `"）
+    return "`"" . JsonEsc(s) . "`""
+}
+
+JsonEsc(s) {                             ; 只处理反斜杠与引号（Windows 路径够用）
+    s := StrReplace(String(s), "\", "\\")
+    return StrReplace(s, "`"", "\`"")
+}
+
 Q(s) {                                  ; cmd 里给单个参数加引号（空串也保留成空参数）
     return '"' . s . '"'
 }
@@ -1849,7 +1953,9 @@ ArgsToStr(a) {
     return s
 }
 
-BuildInner(o, addCheck) {               ; 交给 cmd 的内层命令（不含 cmd.exe / title）
+BuildInner(o, addCheck, logPath := "") {   ; 交给 cmd 的内层命令（不含 cmd.exe / title）
+    if (EffectiveEngine(o) = "poly")
+        return PolyDriver(o, logPath)     ; poly：引擎直吃 GGUF，走 serve/server.py --config
     return Q(PY) . " -X utf8 " . Q(DRIVER) . " " . ArgsToStr(BuildArgs(o, addCheck))
 }
 
@@ -1858,7 +1964,7 @@ BuildInner(o, addCheck) {               ; 交给 cmd 的内层命令（不含 cm
 ;   "剥掉最外层那一对引号" 的规则处理 —— 多包一层会变成 """，反而把 python 路径剥坏（rc=1 系统找不到指定的路径）
 
 BuildLaunchCmd(o, addCheck, logPath) {
-    return Q(A_ComSpec) . " /c " . Q(BuildInner(o, addCheck) . " > " . Q(logPath) . " 2>&1")
+    return Q(A_ComSpec) . " /c " . Q(BuildInner(o, addCheck, logPath) . " > " . Q(logPath) . " 2>&1")
 }
 
 ; ------------------------------------------------- 3. 状态查询
@@ -2308,6 +2414,19 @@ Preflight(o, addCheck) {
     t0 := A_TickCount
     o := Normalize(o)
     problems := [], warns := []
+    if (EffectiveEngine(o) = "poly") {        ; poly 的依赖与 0.1.43 完全不同
+        if (PolyEngineExe() = "")
+            problems.Push("poly 引擎缺失: 把 strata-poly.exe 放到 " . A_ScriptDir . "\engine\")
+        if (ServePy() = "")
+            problems.Push("服务层缺失: serve\server.py")
+        if (PolyTokenizer() = "")
+            problems.Push("tokenizer 缺失: 需要一个含 vocab.json 的目录，放到 engine\tokenizer\")
+        if (Prop(o, "native", "") = "")
+            problems.Push("没有指定 GGUF 模型文件：poly 直接吃 GGUF（分片只选 -00001，引擎会自己找下一片）")
+        else if !FileExist(Prop(o, "native", ""))
+            problems.Push("模型文件不存在: " . Prop(o, "native", ""))
+        return {ok: problems.Length = 0, msg: Join(problems, "`n"), warns: warns}
+    }
     if !FileExist(EXE)
         problems.Push("引擎缺失: " . EXE . "  （把 strata.exe 放到启动器旁边，或设 STRATA_HOME）")
     if !FileExist(SERVER_PY)
@@ -2846,6 +2965,103 @@ MergePreset(mode, cur, q) {
     return p
 }
 
+PolyCapacityInfo(model) {                ; 读 results/poly-capacity-*.json（只含实测点；AHK 里用正则取，不引 JSON 库）
+    if (model = "")
+        return 0
+    stem := RegExReplace(SubStr(model, InStr(model, "\", , -1) + 1), "[^A-Za-z0-9_.-]+", "-")
+    f := RESULTS . "\poly-capacity-" . SubStr(stem, 1, 60) . ".json"
+    if !FileExist(f)
+        return 0
+    txt := ""
+    try txt := FileRead(f, "UTF-8")
+    if (txt = "")
+        return 0
+    return PolyParsePoints(txt)
+}
+
+PolyParsePoints(txt) {                   ; {ctx: {slots, decode_tok_s, mode}} 的正则解析（自检覆盖）
+    if (txt = "")
+        return 0
+    pts := []
+    pos := 1
+    while (k := RegExMatch(txt, '"([0-9]{3,7})":\s*\{([^}]*)\}', &m, pos)) {
+        body := m[2]
+        slots := 0, dec := 0, md := ""
+        if RegExMatch(body, '"slots":\s*([0-9]+)', &s1)
+            slots := Integer(s1[1])
+        if RegExMatch(body, '"decode_tok_s":\s*([0-9.]+)', &s2)
+            dec := Float(s2[1])
+        if RegExMatch(body, '"mode":\s*"([a-z]+)"', &s3)
+            md := s3[1]
+        pts.Push({ctx: Integer(m[1]), slots: slots, decode: dec, mode: md})
+        pos := k + StrLen(m[0])
+    }
+    return pts.Length ? pts : 0
+}
+
+PolyBoundaryText(model) {                ; 只报实测点：ctx / 专家槽 / decode（不插值、不外推）
+    pts := PolyCapacityInfo(model)
+    if !IsObject(pts)
+        return Bi("（poly 引擎：这个模型还没有实测点，先在短/长模式各跑一次）",
+                  " (poly engine: no measured points yet; run short and long once)")
+    s := ""
+    for p in pts
+        s .= (s = "" ? "" : "  ·  ") . p.mode . " " . p.ctx . " K: " . p.slots . " 槽"
+           . (p.decode > 0 ? " / " . Round(p.decode, 1) . " tok/s" : "")
+    return "（" . s . "）"
+}
+
+KvListFor(eng) {                         ; poly 的 KV 档位与 0.1.43 完全不同
+    return (eng = "poly") ? POLY_KV_LIST : KV_LIST
+}
+
+ApplyEngineUi(eng) {                     ; 引擎相关的控件状态（poly 不需要 mtp/draft/reserve 调参）
+    global
+    if !IsSet(kvD) || !IsObject(kvD)
+        return
+    isPoly := (eng = "poly")
+    try {
+        want := KvListFor(eng)
+        cur := kvD.Text
+        if (cur = "" || !HasVal(want, cur)) {
+            kvD.Delete()
+            for x in want
+                kvD.Add([x])
+            kvD.Text := want[1]
+        } else if (kvD.Items.Length != want.Length) {
+            kvD.Delete()
+            for x in want
+                kvD.Add([x])
+            kvD.Text := cur
+        }
+    }
+    for ctl, on in [[Prop2("mtpD"), !isPoly], [Prop2("draftD"), !isPoly]] {
+        if IsObject(ctl)
+            try ctl.Enabled := on
+    }
+    if (isPoly && IsSet(resvE) && IsObject(resvE))
+        resvE.Text := "256"              ; 引擎下限，poly 更低会被拒
+    if (isPoly && IsSet(mtpD) && IsObject(mtpD))
+        SetStatusText(Bi("poly 引擎（Qwen4）：KV 只能用 nvfp4/q8_0/fp16；草稿由 --window 8 自动，"
+            . "mtp/draft 不适用（DFlash2 在 4 GB 装不下）",
+            "poly engine (Qwen4): KV is nvfp4/q8_0/fp16 only; drafting is --window 8, "
+            . "mtp/draft do not apply (DFlash2 does not fit in 4 GB)"), "000080")
+}
+
+Prop2(name) {                            ; 按名字取全局控件（不存在返回 0，不抛错）
+    global
+    if !IsSet(%name%)
+        return 0
+    return %name%
+}
+
+HasVal(arr, v) {
+    for x in arr
+        if (x = v)
+            return true
+    return false
+}
+
 ApplyPreset(mode) {
     global gIgnoreIni
     cur := CollectCurrent()
@@ -2858,6 +3074,7 @@ ApplyPreset(mode) {
         . p.resident . " / mtp=" . p.mtp . " / MTP " . p.mtp . "（port/cors/thinking 保留原值）",
         "Switched to " . (mode = "long" ? "long mode" : "short mode") . ": ctx=" . p.ctx . " / resident="
         . p.resident . " / mtp=" . p.mtp . " (port/cors/thinking kept)"), "000080")
+    ApplyEngineUi(EffectiveEngine(p))
     Tip(Bi((mode = "long" ? "长模式" : "短模式") . "：ctx=" . p.ctx . " / " . p.kv
         . (p.resident > 0 ? " / 流式" . p.resident : " / 全常驻") . " / MTP " . p.mtp,
         (mode = "long" ? "long mode" : "short mode") . ": ctx=" . p.ctx . " / " . p.kv
@@ -3100,9 +3317,14 @@ UpdateDerived() {
         return
     o := CollectFields()
     if (o.ctx > 0 && o.resident >= 0) {
-        bad := BoundaryExceeded(o)
-        bndT.SetFont("s9 " . (bad ? "cC00000" : "c006400"))
-        bndT.Text := BoundsLabel() . BoundaryText(o)
+        if (EffectiveEngine(o) = "poly") {
+            bndT.SetFont("s9 c006400")
+            bndT.Text := BoundsLabel() . PolyBoundaryText(Prop(o, "native", ""))
+        } else {
+            bad := BoundaryExceeded(o)
+            bndT.SetFont("s9 " . (bad ? "cC00000" : "c006400"))
+            bndT.Text := BoundsLabel() . BoundaryText(o)
+        }
     }
     MakeLinks(o.port > 0 ? o.port : 1339, gMonitorOn)
     UpdateSimpleDerived(o.port > 0 ? o.port : 1339)
@@ -3927,6 +4149,40 @@ Selftest() {
     SelfCheck("短模式：显式 0 写 --kv-resident 0、不带 --mtp", InStr(sLine, '--kv-resident "0"') > 0 && !InStr(sLine, "--mtp"))
     SelfCheck("留空则不写 --kv-resident", !InStr(ArgsToStr(BuildArgs(Normalize({resident: 0, residentRaw: ""}), false)), "--kv-resident"))
     SelfCheck("短模式：AHK 参数生成与预置一致", ArgsToStr(BuildArgs(ModePreset("short"), false)) = sLine)
+    ; poly 引擎（Qwen4）：契约与 strata/ctl/engines/poly.py 一致
+    paS := ArgsToStr(PolyArgs({mode: "short", model: "m.gguf"}))
+    paL := ArgsToStr(PolyArgs({mode: "long", model: "m.gguf"}))
+    SelfCheck("poly 短模式：--kv nvfp4 + ctx 32768", InStr(paS, '--kv "nvfp4"') > 0 && InStr(paS, '--max-context "32768"') > 0)
+    SelfCheck("poly 长模式：含 --basinkv、不含 --kv", InStr(paL, "--basinkv") > 0 && !InStr(paL, "--kv "))
+    SelfCheck("poly 长模式：热片 512 + int8", InStr(paL, '--basinkv-resident "512"') > 0 && InStr(paL, '--basinkv-kv-quant "int8"') > 0)
+    SelfCheck("poly 两模式：reserve 都是引擎下限 256", InStr(paS, '--vram-reserve-mib "256"') > 0 && InStr(paL, '--vram-reserve-mib "256"') > 0)
+    SelfCheck("poly 配置 JSON：含 exe 与 args 且转义正确",
+        InStr(PolyConfigJson({mode: "short", model: "E:\m\a.gguf"}, "D:\x", 1339, "D:\e\strata-poly.exe"),
+              '"exe": "D:\\e\\strata-poly.exe"') > 0)
+    SelfCheck("poly：vision=off 不带 mmproj", !InStr(ArgsToStr(PolyArgs({mode: "short", vision: "off", mmproj: "mm.gguf"})), "--mmproj"))
+    ; poly 预置两档 + 引擎定位
+    pps := PolyModePreset("short"), ppl := PolyModePreset("long")
+    SelfCheck("poly 预置：短 32768 / 长 81920", pps.polyCtx = 32768 && ppl.polyCtx = 81920)
+    SelfCheck("poly 预置：短参数含 nvfp4 与 32768",
+        InStr(ArgsToStr(PolyArgs(pps)), '--kv "nvfp4"') > 0 && InStr(ArgsToStr(PolyArgs(pps)), '"32768"') > 0)
+    SelfCheck("poly 预置：长参数含 basinkv 且无 --kv",
+        InStr(ArgsToStr(PolyArgs(ppl)), "--basinkv") > 0 && !InStr(ArgsToStr(PolyArgs(ppl)), "--kv "))
+    SelfCheck("poly 引擎定位：找不到就返回空串（不抛错）", PolyEngineExe() = "" || InStr(PolyEngineExe(), "strata-poly.exe") > 0)
+    ; 引擎判定与启动命令分发
+    SelfCheck("引擎判定：Qwen4 的 GGUF -> poly", EffectiveEngine({native: "E:\m\Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf"}) = "poly")
+    SelfCheck("引擎判定：Qwen3.6 的 GGUF -> strata", EffectiveEngine({native: "E:\m\Qwen3.6-35B-A3B-UD-IQ3_S.gguf"}) = "strata")
+    SelfCheck("引擎判定：显式 engine=poly 覆盖文件名", EffectiveEngine({native: "x.gguf", engine: "poly"}) = "poly")
+    SelfCheck("poly 的 KV 档位：nvfp4/q8_0/fp16（无 k8v4）", !HasVal(KvListFor("poly"), "k8v4") && HasVal(KvListFor("poly"), "nvfp4"))
+    SelfCheck("strata 的 KV 档位不受影响", HasVal(KvListFor("strata"), "k8v4"))
+    SelfCheck("poly 容量文件解析：取到 ctx/槽位/decode（1 基数组）",
+        PolyParsePoints('{"points": {"32768": {"mode": "short", "ctx": 32768, "slots": 39, "decode_tok_s": 47.59},'
+            . ' "81920": {"mode": "long", "ctx": 81920, "slots": 22, "decode_tok_s": 42.75}}}')[1].slots = 39)
+    SelfCheck("poly 容量文件解析：空/坏文件返回 0", PolyParsePoints("") = 0)
+    SelfCheck("poly 模型名：去掉 .gguf 与分片后缀",
+        PolyModelName({native: "E:\\m\\Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf"}) = "Qwen4-35B-A3B-UD-IQ3_S")
+    SelfCheck("poly 配置 JSON 带 log 字段",
+        InStr(PolyConfigJson({mode: "short", model: "a.gguf"}, "D:\x", 1339, "e.exe", "D:\r\p.log"), '"log": "D:\\r\\p.log"') > 0)
+    SelfCheck("strata 分支仍是驱动（不写 --config）", !InStr(BuildInner({mode: "short", native: "x.gguf"}, false, "l.log"), "--config"))
     ; INI 往返：用一个临时 INI，验证 chat_template 真的存得下、读得回（不碰真 INI）
     global INI
     savedIni := INI
@@ -4580,6 +4836,14 @@ SelftestError(err, mode) {              ; 自检/自测出错时写报告文件�
     try FileAppend("[" . FormatTime(A_Now, "HH:mm:ss") . "] " . A_Args[1] . " ERROR: "
         . err.Message . " @" . err.Line . "`n", A_ScriptDir . "\strata-launcher-error.txt", "UTF-8")
     ExitApp(2)
+}
+
+if (A_Args.Length >= 1 && A_Args[1] = "--polydry") {   ; 只打印 poly 启动命令（不执行），给验收用
+    po := PolyModePreset(A_Args.Length >= 2 ? A_Args[2] : "short")
+    po.native := A_Args.Length >= 3 ? A_Args[3] : ""
+    po.port := 1339
+    FileAppend(BuildInner(po, false, "D:\\dev\\results\\poly-dry.log") . "`n", "*")
+    ExitApp 0
 }
 
 if (A_Args.Length >= 1 && A_Args[1] = "--selftest") {
