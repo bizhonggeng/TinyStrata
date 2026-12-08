@@ -58,7 +58,7 @@ global GUARD_LOG := ""
 global TPL_DIR  := ""
 global gLocated := false  ; Locate() 有没有真的找到 strata.exe
 global gLocateHow := ""   ; 从哪个目录找到的（状态行要显示）
-global APP_VER := "0.1.9"       ; 与 Release tag 对齐
+global APP_VER := "0.1.10"       ; 与 Release tag 对齐
 global PROJ_URL := "https://github.com/bizhonggeng/TinyStrata"
 global UPSTREAM_URL := "https://github.com/Niko1221/Strata"
 global MODEL_URL := "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF"       ; 启动器版本（与 Release tag 对齐）
@@ -103,6 +103,7 @@ global gAbout := 0                ; 「关于」窗口
 global gPack := ""                ; 本次实际用的 pack 目录（"" = 沿用模板里的 --pack）
 global gAppliedEngine := ""       ; 上次应用过 UI 的引擎（strata / poly）
 global gCurModel := ""             ; 当前模型路径（SetFields 写入；判定引擎与读容量都以它为准）
+global gCurMode := ""              ; 当前模式（simple/pro 的 short/long；帮助文案与 kv 列表要用）
 global gRebuilding := false      ; 正在销毁/重建窗口：定时器与按钮必须停手（否则读到已销毁的控件）
 global gLastBasePort := -1        ; 简洁模式里 base_url / 网页聊天链接上次用的端口
 global SIMPLE_W := 460            ; 简洁模式窗口尺寸 + 浏览器那一行的位置（自检会检查它离底部有留白）
@@ -1831,6 +1832,7 @@ BuildArgs(o, addCheck) {
 
 PolyArgs(o) {
     rawCtx := Prop(o, "ctx", 0)              ; Normalize 之后 ctx 会被填成 20480，必须先取值
+    rawRes := Trim(String(Prop(o, "residentRaw", "")), " `t`r`n")
     o := Normalize(o)
     mode := Prop(o, "mode", "short")
     ctx := rawCtx                            ; 界面里填的 ctx 优先（用户改成 120k 就传 120k）
@@ -1839,14 +1841,17 @@ PolyArgs(o) {
     model := Prop(o, "model", Prop(o, "native", ""))
     a := ["--model", model, "--max-context", String(ctx), "--vram-reserve-mib", "256",
           "--ple-direct", "--ram-experts-mib", String(Prop(o, "ramExperts", 11264)), "--window", "8"]
-    resRaw := Trim(String(Prop(o, "residentRaw", "")), " `t`r`n")      ; 留空≠0：留空就不写
     if (mode = "long") {
         ; BasinKV 自带 FP16 热片 + int8 主机层，与 --kv / --kv-resident 互斥（引擎会拒绝）
-        a.Push("--basinkv", "--basinkv-resident", String(Prop(o, "basinkvResident", 512)), "--basinkv-kv-quant", "int8")
+        ; 界面上的 resident 在长模式就是热片大小（--basinkv-resident）
+        resv := IntOr(rawRes, 0)
+        if (resv <= 0)
+            resv := Prop(o, "basinkvResident", 512)
+        a.Push("--basinkv", "--basinkv-resident", String(resv), "--basinkv-kv-quant", "int8")
     } else if (mode = "short") {
         a.Push("--kv", Prop(o, "kvPoly", "nvfp4"))
-        if (resRaw != "")
-            a.Push("--kv-resident", String(Prop(o, "resident", 0)))
+        if (rawRes != "")
+            a.Push("--kv-resident", String(IntOr(rawRes, 0)))
     }
     mm := Prop(o, "mmproj", "")
     if (Prop(o, "vision", "off") = "cpu" && mm != "")
@@ -1857,6 +1862,7 @@ PolyArgs(o) {
 PolyModePreset(mode) {                  ; poly 的两档预置（不改 Qwen3.6 的 ModePreset）
     long := (mode = "long")
     return {mode: long ? "long" : "short", ctx: long ? 81920 : 32768, polyCtx: long ? 81920 : 32768, basinkvResident: 512,
+            resident: long ? 512 : 0, residentRaw: long ? "512" : "",
             ramExperts: 11264, vision: "off", modelName: "Qwen4-35B-A3B-UD-IQ3_S",
             title: long ? "Strata POLY LONG - Qwen4-35B-A3B (81920 ctx, BasinKV 512)"
                         : "Strata POLY SHORT - Qwen4-35B-A3B (32768 ctx, nvfp4)"}
@@ -2979,13 +2985,17 @@ SetFields(o) {
     global visD, vistokE, nativeE, mmprojE, gInSetFields
     global tempE, toppE, topkE, minpE, prespenE, reppenE, dryE
     o := Normalize(o)
+    ; poly 短模式的旧 INI 里可能留着 Qwen3.6 的 20480：那不是 poly 的默认（32768），换过来
+    if (EffectiveEngine(o) = "poly" && o.mode = "short" && IntOr(o.ctx, 0) = 20480)
+        o.ctx := 32768
     ctxE.Value := String(o.ctx)
     ; KV 档位随引擎变（poly 只有 nvfp4/q8_0/fp16）：列表先对齐，再设值，否则 DropDownList 报 Invalid value
-    kvList := KvListFor(EffectiveEngine(o))
+    kvList := KvListFor(EffectiveEngine(o), o.mode)
     kvD.Delete()                             ; v2 的 DropDownList 没有 Items 属性：重建列表最稳
     for x in kvList
         kvD.Add([x])
-    kvD.Text := InList(o.kv, kvList, kvList[1])
+    kvD.Text := InList(Prop(o, "kv", ""), kvList, kvList[1])
+    try kvD.Enabled := (kvList.Length > 1)   ; 长模式只有 basinkv：置灰，别让人以为能调
     resE.Value := String(o.resident)
     ; 界面值：mtp=off -> off；否则按 mtp_cpu_moe 决定 cpu / gpu
     RefreshMtpList(mtpD, o.mode)
@@ -2994,6 +3004,8 @@ SetFields(o) {
         : ((Prop(o, "mtp_cpu_moe", "off") = "on") ? "cpu" : "gpu")
     if (o.mode = "long" && want = "gpu")
         want := "cpu"
+    if (EffectiveEngine(o) = "poly" && o.mode = "long" && IntOr(resE.Value, 0) <= 0)
+        resE.Value := String(Prop(o, "basinkvResident", 512))   ; 长模式的 resident 就是热片大小
     try sessD.Text := InList(Prop(o, "session_save", "4K"), SESS_LIST, "4K")
     mtpD.Text := want
     draftD.Text := InList(o.draft, DRAFT_LIST, "full")
@@ -3027,6 +3039,7 @@ SetFields(o) {
         gCurModel := Prop(o, "native", "")   ; 只在真有模型路径时更新（别被不含 native 的 SetFields 清空）
     ; 兼容 INI 键名大小写：从控件再确认一次
     eng := EffectiveEngine(o)              ; o 带 native：引擎判定在这里最可靠
+    gCurMode := o.mode
     ApplyEngineUi(eng)
     if (!(IsSet(gRebuilding) && gRebuilding))
         try UpdateDerived()                ; 边界行只有这一个写点（避免两处文案来回跳）
@@ -3119,12 +3132,14 @@ PolyCeiling(model) {                     ; 从容量文件里读实测到的 --m
     return 0
 }
 
-KvListFor(eng) {                         ; poly 的 KV 档位与 0.1.43 完全不同
-    return (eng = "poly") ? POLY_KV_LIST : KV_LIST
+KvListFor(eng, mode := "") {             ; poly 的 KV 档位与 0.1.43 完全不同
+    if (eng = "poly")
+        return (mode = "long") ? ["basinkv"] : POLY_KV_LIST   ; 长模式走 BasinKV，没有 --kv
+    return KV_LIST
 }
 
 ApplyEngineUi(eng) {                     ; 引擎相关的控件状态（poly 不调 mtp/draft，reserve 锁引擎下限）
-    global gAppliedEngine
+    global gAppliedEngine, help1T, help2T, kvD, resvE, mtpD, draftD, gCurMode
     gAppliedEngine := eng
     if !IsSet(kvD) || !IsObject(kvD)
         return
@@ -3137,6 +3152,23 @@ ApplyEngineUi(eng) {                     ; 引擎相关的控件状态（poly �
         resvE.Text := "256"              ; 引擎下限，poly 更低会被拒
     if (isPoly && IsSet(mtpD) && IsObject(mtpD))
         try mtpD.Text := "off"           ; poly 没有 MTP：显示 off，不要留着 Qwen3.6 的 cpu/gpu
+    if (IsSet(help1T) && IsObject(help1T)) {
+        if (isPoly) {
+            try {
+                help1T.Text := Bi("ctx · kv：短模式 nvfp4/q8_0/fp16；长模式固定 BasinKV（没有 --kv）· resident：短=--kv-resident、长=热片 token · reserve 留给别人",
+                    "ctx * kv: short = nvfp4/q8_0/fp16; long = BasinKV (no --kv) * resident: short = --kv-resident, long = slab tokens * reserve")
+                help2T.Text := Bi("BasinKV 与 --kv 互斥；长模式落盘按 FP16 行（22.5 KB/token），短模式 nvfp4 只要一半",
+                    "BasinKV and --kv are exclusive; long saves FP16 rows (22.5 KB/token), short nvfp4 is half")
+            }
+        } else {
+            try {
+                help1T.Text := Bi("ctx 上下文窗口 · kv K/V 存储（k8v4 最省显存）· mtp 草稿专家放哪（gpu 显存 / cpu 内存）· reserve 留给别人 · resident 留空=不写、0=显式全常驻、≥20480=流式",
+                    "ctx * kv storage * mtp * reserve * resident (empty = not written)")
+                help2T.Text := Bi("能开多大 ctx 由模型的显存占用与 kv 方式决定，不由预设决定；边界检查按本机实测表算",
+                    "how much ctx fits depends on the model's VRAM use and the kv format")
+            }
+        }
+    }
     if (isPoly)
         SetStatusText(Bi("poly 引擎（Qwen4）：KV 只能用 nvfp4/q8_0/fp16；草稿由 --window 8 自动，"
             . "mtp/draft 不适用（DFlash2 在 4 GB 装不下）",
@@ -3723,8 +3755,8 @@ BuildGui() {
     bndT := g.AddText("x22 y94 w676 c006400", "边界检查: —")
     rShort.OnEvent("Click", (*) => ApplyPreset("short"))
     rLong.OnEvent("Click", (*) => ApplyPreset("long"))
-    g.AddText("x22 y56 w676 c404040", "ctx 上下文窗口 · kv K/V 存储（k8v4 最省显存）· mtp 草稿专家放哪（gpu 显存 / cpu 内存）· reserve 留给别人 · resident 留空=不写、0=显式全常驻、≥20480=流式")
-    g.AddText("x22 y74 w676 c404040", "能开多大 ctx 由模型的显存占用与 kv 方式决定，不由预设决定；边界检查按本机实测表算")
+    help1T := g.AddText("x22 y56 w676 c404040", "ctx 上下文窗口 · kv K/V 存储（k8v4 最省显存）· mtp 草稿专家放哪（gpu 显存 / cpu 内存）· reserve 留给别人 · resident 留空=不写、0=显式全常驻、≥20480=流式")
+    help2T := g.AddText("x22 y74 w676 c404040", "能开多大 ctx 由模型的显存占用与 kv 方式决定，不由预设决定；边界检查按本机实测表算")
     g.AddGroupBox("x8 y118 w704 h206", "参数（改完直接点启动；字段名与驱动一致）")
       ; 模型两行（与简洁模式同形状）：标签 + 只读路径 + 选择…
     g.AddText("x22 y142 w44", "GGUF")
@@ -4323,6 +4355,11 @@ Selftest() {
         InStr(ArgsToStr(PolyArgs({mode: "short", residentRaw: "0", resident: 0})), '--kv-resident "0"') > 0)
     SelfCheck("poly 短模式：vision=cpu 才带 --mmproj",
         InStr(ArgsToStr(PolyArgs({mode: "short", vision: "cpu", mmproj: "mm.gguf"})), '--mmproj') > 0)
+    SelfCheck("poly 长模式的 KV 只有 basinkv 一项（界面不撒谎）",
+        KvListFor("poly", "long").Length = 1 && KvListFor("poly", "long")[1] = "basinkv")
+    SelfCheck("poly 长模式：resident 当热片（默认 512）",
+        InStr(ArgsToStr(PolyArgs({mode: "long", residentRaw: "1024", resident: 1024})), '--basinkv-resident "1024"') > 0
+        && InStr(ArgsToStr(PolyArgs({mode: "long"})), '--basinkv-resident "512"') > 0)
     SelfCheck("poly 长模式：basinkv 与 --kv-resident 不同时出现（互斥）",
         !InStr(ArgsToStr(PolyArgs({mode: "long", residentRaw: "0", resident: 0})), "--kv-resident"))
     SelfCheck("会话落盘下拉：off=0 / 1K=1024 / 4K=4096 / 8K=8192",
