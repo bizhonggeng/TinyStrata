@@ -58,7 +58,7 @@ global GUARD_LOG := ""
 global TPL_DIR  := ""
 global gLocated := false  ; Locate() 有没有真的找到 strata.exe
 global gLocateHow := ""   ; 从哪个目录找到的（状态行要显示）
-global APP_VER := "0.1.8"       ; 与 Release tag 对齐
+global APP_VER := "0.1.9"       ; 与 Release tag 对齐
 global PROJ_URL := "https://github.com/bizhonggeng/TinyStrata"
 global UPSTREAM_URL := "https://github.com/Niko1221/Strata"
 global MODEL_URL := "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF"       ; 启动器版本（与 Release tag 对齐）
@@ -117,6 +117,9 @@ global S_BASE_H := 26
 global KV_LIST := ["k8v4", "q4_0", "int8", "fp16"]
 ; poly(qwen4exp) 只认这三种；k8v4/int8/int8k/fp8 在它那里是别的架构（实测 unknown format）
 global POLY_KV_LIST := ["nvfp4", "q8_0", "fp16"]
+; 会话落盘（autosave 阈值）：off 关；1K/4K/8K = 多少 token 起开始落盘
+global SESS_LIST := ["off", "1K", "4K", "8K"]
+global SESS_TOKENS := Map("off", 0, "1K", 1024, "4K", 4096, "8K", 8192)
 
 ; MTP 选项按模式：短模式 = gpu（专家在显存）/ off；长模式 = cpu（专家在主机内存，省 312 MiB）/ off
 global TPL_DIR := ""   ; chat 模板默认目录（Locate() 里按 HOME\templates 定）
@@ -1510,6 +1513,7 @@ Normalize(o) {
     n.chat_template := Prop(o, "chat_template", "")
     ; mtp_mode 是唯一真相源（下拉框：gpu / cpu / off），由它派生 mtp 与 mtp_cpu_moe：
     ;   gpu -> --mtp + 专家在显存；cpu -> --mtp + --mtp-cpu-moe 1；off -> 不给 --mtp（保留 --spec）
+    n.session_save := InList(Prop(o, "session_save", "4K"), SESS_LIST, "4K")
     n.mtp_mode := InList(Prop(o, "mtp_mode", "gpu"), ["gpu", "cpu", "off"], "gpu")
     n.mtp := (n.mtp_mode = "off" ? "off" : "on")
     n.mtp_cpu_moe := (n.mtp_mode = "cpu" ? "on" : "off")
@@ -2024,7 +2028,18 @@ BuildInner(o, addCheck, logPath := "") {   ; 交给 cmd 的内层命令（不含
 ;   "剥掉最外层那一对引号" 的规则处理 —— 多包一层会变成 """，反而把 python 路径剥坏（rc=1 系统找不到指定的路径）
 
 BuildLaunchCmd(o, addCheck, logPath) {
-    return Q(A_ComSpec) . " /c " . Q(BuildInner(o, addCheck, logPath) . " > " . Q(logPath) . " 2>&1")
+    env := SessionEnvPrefix(o)                  ; 会话落盘阈值（cmd 内联 set，子进程继承）
+    return Q(A_ComSpec) . " /c " . Q(env . BuildInner(o, addCheck, logPath) . " > " . Q(logPath) . " 2>&1")
+}
+
+SessionEnvPrefix(o) {
+    v := SessionSaveTokens(Prop(o, "session_save", "4K"))
+    return "set STRATA_AUTOSAVE_MIN_TOKENS=" . v . "&& "
+}
+
+SessionSaveTokens(txt) {
+    global SESS_TOKENS
+    return SESS_TOKENS.Has(txt) ? SESS_TOKENS[txt] : 4096
 }
 
 ; ------------------------------------------------- 3. 状态查询
@@ -2627,6 +2642,8 @@ DoLaunch(addCheck) {
     logPath := DriverLogFor(o.mode)
     try DirCreate(RESULTS)                 ; 重定向目标目录必须存在，否则驱动根本起不来
     cmd := BuildLaunchCmd(o, addCheck, logPath)
+    try FileAppend(FormatTime(A_Now, "HH:mm:ss") . " [info] 会话落盘=" . Prop(o, "session_save", "?") . " cmd=" . SubStr(cmd, 1, 160) . "`n",
+        RESULTS . "\strata-launcher-messages.log", "UTF-8")
     SetStatusText(Bi((addCheck ? "已发起预览 --check" : "已发起启动") . "：ctx=" . o.ctx . " / " . o.kv . " / mtp " . o.mtp
         . "（后台运行，不弹窗口；输出写 " . logPath . "）",
         (addCheck ? "Preview --check started" : "Start requested") . ": ctx=" . o.ctx . " / " . o.kv . " / mtp " . o.mtp
@@ -2923,6 +2940,7 @@ CollectFields() {
     o.residentRaw := Trim(resE.Value, " `t`r`n")
     o.resident := IntOr(o.residentRaw, -1)
     ; 界面的 MTP 下拉框是 gpu/cpu/off，映射成引擎的两个开关
+    o.session_save := DdlText(sessD, "4K")      ; 界面：off / 1K / 4K / 8K
     o.mtp_mode := DdlText(mtpD, (o.mode = "long" ? "cpu" : "gpu"))
     if (o.mode = "long" && o.mtp_mode = "gpu")
         o.mtp_mode := "cpu"          ; 长模式没有 gpu（装不下）
@@ -2976,6 +2994,7 @@ SetFields(o) {
         : ((Prop(o, "mtp_cpu_moe", "off") = "on") ? "cpu" : "gpu")
     if (o.mode = "long" && want = "gpu")
         want := "cpu"
+    try sessD.Text := InList(Prop(o, "session_save", "4K"), SESS_LIST, "4K")
     mtpD.Text := want
     draftD.Text := InList(o.draft, DRAFT_LIST, "full")
     resvE.Value := String(o.reserve)
@@ -3752,7 +3771,9 @@ BuildGui() {
     g.AddText("x22 y312 w58", "模板")
     chatTplE := g.AddEdit("x82 y308 w286", "")
     g.AddButton("x374 y306 w56 h24", "选择…").OnEvent("Click", (*) => PickChatTpl())
-    g.AddText("x436 y312 w150 c404040", "留空=用 pack 自带")
+    g.AddText("x436 y312 w128 c404040", "留空=用 pack 自带")
+    g.AddText("x566 y312 w64", "会话落盘")
+    sessD := g.AddDropDownList("x634 y306 w78", SESS_LIST)
     g.AddGroupBox("x8 y332 w704 h64", "采样（留空 = 该键不写；thinking=off → reasoning_effort=none）")
     ; 7 列网格：标签宽 46 / 输入宽 44 / 列距 98（列起点 x22/120/218/316/414/512/610）
     g.AddText("x22 y356 w46", "temp")
@@ -4164,7 +4185,7 @@ LoadSection(sec, mode) {
         return p
     for k in ["kv", "mtp_mode", "mtp", "draft", "cors", "thinking", "preserve", "host", "apikey", "chat_template", "dry",
               "temperature", "top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty",
-              "vision", "vision_tokens", "template", "native", "mmproj"]
+              "vision", "vision_tokens", "template", "native", "mmproj", "session_save"]
         p.%k% := IniRead(INI, sec, k, Prop(p, k, ""))
     for k in ["ctx", "resident", "reserve", "port"]
         p.%k% := IntOr(IniRead(INI, sec, k, String(Prop(p, k, 0))), Prop(p, k, 0))
@@ -4304,6 +4325,12 @@ Selftest() {
         InStr(ArgsToStr(PolyArgs({mode: "short", vision: "cpu", mmproj: "mm.gguf"})), '--mmproj') > 0)
     SelfCheck("poly 长模式：basinkv 与 --kv-resident 不同时出现（互斥）",
         !InStr(ArgsToStr(PolyArgs({mode: "long", residentRaw: "0", resident: 0})), "--kv-resident"))
+    SelfCheck("会话落盘下拉：off=0 / 1K=1024 / 4K=4096 / 8K=8192",
+        SessionSaveTokens("off") = 0 && SessionSaveTokens("1K") = 1024 && SessionSaveTokens("4K") = 4096 && SessionSaveTokens("8K") = 8192)
+    SelfCheck("会话落盘：off 时启动命令里是 MIN_TOKENS=0",
+        InStr(SessionEnvPrefix({session_save: "off"}), "STRATA_AUTOSAVE_MIN_TOKENS=0") > 0)
+    SelfCheck("会话落盘：默认 4K -> 4096",
+        InStr(SessionEnvPrefix({}), "STRATA_AUTOSAVE_MIN_TOKENS=4096") > 0)
     SelfCheck("poly serve 命令行带 --slot-save-path（会话落盘/autosave 的前提）",
         InStr(PolyDriver({mode: "short", port: 1339, model: "m.gguf"}, "D:\dev\results\t.log"), "--slot-save-path") > 0)
     ; poly 预置两档 + 引擎定位

@@ -11,7 +11,7 @@ Every number below was measured on the machine in §2. Nothing here is extrapola
 | Piece | What it is |
 |---|---|
 | `strata.exe` | Strata 0.1.43 + 10 patches (§5). 64,747,008 B, `sha256 8b01900e…` |
-| `TinyStrata-Launcher.exe` | GUI: pick a GGUF, press Start. 1,520,128 B, not UPX-packed |
+| `TinyStrata-Launcher.exe` | GUI: pick a GGUF, press Start. 1,521,152 B, not UPX-packed |
 | `strata/ctl/` | Middle layer: parameter derivation, VRAM ceiling/suggestion, preflight codes, log parsing |
 | `patches/` | The 10 patches as `git am`-able files |
 
@@ -61,7 +61,7 @@ program holding the card is the usual cause. Check `nvidia-smi --query-gpu=memor
 | VRAM ceiling for this model+card | 109,568 ctx | launcher's boundary line, from `serve/prepare.py` |
 | Suggested ctx (keeps ~400 slots) | 16,384 | same line, `ctx_suggested` |
 | Expert cache per slot | 1.229 MiB | 12.0 GiB experts ÷ 10,240 slots |
-| Launcher self-test | 208 checks, 0 fail | `TinyStrata-Launcher.exe --selftest` |
+| Launcher self-test | 211 checks, 0 fail | `TinyStrata-Launcher.exe --selftest` |
 
 ## 3. Requirements
 
