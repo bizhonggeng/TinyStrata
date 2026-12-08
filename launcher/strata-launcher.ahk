@@ -58,7 +58,7 @@ global GUARD_LOG := ""
 global TPL_DIR  := ""
 global gLocated := false  ; Locate() 有没有真的找到 strata.exe
 global gLocateHow := ""   ; 从哪个目录找到的（状态行要显示）
-global APP_VER := "0.1.5"       ; 与 Release tag 对齐
+global APP_VER := "0.1.6"       ; 与 Release tag 对齐
 global PROJ_URL := "https://github.com/bizhonggeng/TinyStrata"
 global UPSTREAM_URL := "https://github.com/Niko1221/Strata"
 global MODEL_URL := "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF"       ; 启动器版本（与 Release tag 对齐）
@@ -101,6 +101,8 @@ global gPro := 0                  ; 专业模式窗口
 global gSimple := 0               ; 简洁模式窗口
 global gAbout := 0                ; 「关于」窗口
 global gPack := ""                ; 本次实际用的 pack 目录（"" = 沿用模板里的 --pack）
+global gAppliedEngine := ""       ; 上次应用过 UI 的引擎（strata / poly）
+global gCurModel := ""             ; 当前模型路径（SetFields 写入；判定引擎与读容量都以它为准）
 global gRebuilding := false      ; 正在销毁/重建窗口：定时器与按钮必须停手（否则读到已销毁的控件）
 global gLastBasePort := -1        ; 简洁模式里 base_url / 网页聊天链接上次用的端口
 global SIMPLE_W := 460            ; 简洁模式窗口尺寸 + 浏览器那一行的位置（自检会检查它离底部有留白）
@@ -1848,16 +1850,33 @@ PolyModePreset(mode) {                  ; poly 的两档预置（不改 Qwen3.6 
                         : "Strata POLY SHORT - Qwen4-35B-A3B (32768 ctx, nvfp4)"}
 }
 
-PolyEngineExe() {                        ; 便携包 ./engine/strata-poly.exe，其次 poly 子目录 / 环境变量
-    for c in [A_ScriptDir . "\engine\strata-poly.exe", A_ScriptDir . "\engine\poly\strata-poly.exe",
-              EnvGet("STRATA_POLY_EXE")]
-        if (c != "" && FileExist(c))
-            return c
+PolySearchRoots() {                     ; exe 在 dist\TinyStrata\dist\ 而 engine\ 常在上两层，所以逐层找
+    roots := [A_ScriptDir]
+    d := A_ScriptDir
+    Loop 4 {                              ; dist\TinyStrata\dist 到仓库根要三层
+        d := SubStr(d, 1, Max(InStr(d, "\", , -1) - 1, 1))
+        if (d = "" || d = roots[roots.Length])
+            break
+        roots.Push(d)
+    }
+    return roots
+}
+
+PolyEngineExe() {                        ; <root>\engine\strata-poly.exe（含 poly 子目录）+ STRATA_POLY_EXE
+    if (EnvGet("STRATA_POLY_EXE") != "" && FileExist(EnvGet("STRATA_POLY_EXE")))
+        return EnvGet("STRATA_POLY_EXE")
+    for root in PolySearchRoots()
+        for sub in ["\engine\strata-poly.exe", "\engine\poly\strata-poly.exe"]
+            if FileExist(root . sub)
+                return root . sub
     return ""
 }
 
 PolyModelName(o) {                       ; 服务层的 model 名：GGUF 文件名去掉分片后缀（Normalize 会丢 modelName）
+    global gCurModel
     p := Prop(o, "native", "")
+    if (p = "" && gCurModel != "")
+        p := gCurModel
     if (p = "")
         return Prop(o, "modelName", "model")
     n := SubStr(p, InStr(p, "\", , -1) + 1)
@@ -1865,12 +1884,26 @@ PolyModelName(o) {                       ; 服务层的 model 名：GGUF 文件�
     return RegExReplace(n, "(?i)-\d{5}-of-\d{5}$", "")
 }
 
+CurModelPath() {                         ; 当前模型路径的唯一读取点：GGUF 输入框优先，其次 SetFields 记的值
+    global gCurModel
+    if (IsSet(nativeE) && IsObject(nativeE))
+        try {
+            v := Trim(nativeE.Text)
+            if (v != "")
+                return v
+        }
+    return gCurModel
+}
+
 EffectiveEngine(o) {                    ; 引擎判定：GGUF 名里带 qwen4 → poly（INI 的 engine= 可覆盖）
+    global gCurModel
     o := IsObject(o) ? o : {}
     eng := Trim(String(Prop(o, "engine", "")), " `t")
     if (eng = "poly" || eng = "strata")
         return eng
     p := Prop(o, "native", "")
+    if (p = "" && gCurModel != "")
+        p := gCurModel                        ; CollectFields() 不含 native：用 SetFields 记下的路径
     if (p != "" && InStr(StrLower(p), "qwen4"))
         return "poly"
     return "strata"
@@ -1884,11 +1917,15 @@ ServePy() {                              ; poly 用我们打过补丁的 serve �
 }
 
 PolyTokenizer() {                        ; poly 要 pack 形态的 tokenizer（Qwen4 与 Qwen3.6 同词表：vocab.json 5,737,005 B）
-    for c in [A_ScriptDir . "\engine\tokenizer", A_ScriptDir . "\tokenizer", EnvGet("STRATA_TOKENIZER")]
-        if (c != "" && FileExist(c . "\vocab.json"))
-            return c
-    Loop Files, A_ScriptDir . "\packs\*\tokenizer\vocab.json"    ; 检出布局：packs/<名字>/tokenizer
-        return A_ScriptDir . "\packs\" . SubStr(A_LoopFileDir, InStr(A_LoopFileDir, "\packs\") + 7)
+    if (EnvGet("STRATA_TOKENIZER") != "" && FileExist(EnvGet("STRATA_TOKENIZER") . "\vocab.json"))
+        return EnvGet("STRATA_TOKENIZER")
+    for root in PolySearchRoots() {
+        for sub in ["\engine\tokenizer", "\tokenizer"]
+            if FileExist(root . sub . "\vocab.json")
+                return root . sub
+        Loop Files, root . "\packs\*\tokenizer\vocab.json"        ; 检出布局：packs/<名字>/tokenizer
+            return SubStr(A_LoopFileDir, 1, StrLen(A_LoopFileDir))
+    }
     return ""
 }
 
@@ -1900,7 +1937,9 @@ PolyDriver(o, logPath) {                 ; 写 config JSON，再起 serve（poly
     ; cwd 用引擎所在目录：poly 依赖同目录的 CUDA 13 DLL，换目录会找不到
     if (pex != "")
         cwd := SubStr(pex, 1, InStr(pex, "\", , -1) - 1)
-    txt := PolyConfigJson(o, cwd, Prop(o, "port", 1339), pex, logPath)
+    ; cmd 已经把 stdout 重定向到 logPath（独占句柄），serv 不能再打开同一个文件
+    serveLog := RegExReplace(logPath, "(?i)\.log$", "") . "-serve.log"
+    txt := PolyConfigJson(o, cwd, Prop(o, "port", 1339), pex, serveLog)
     try FileDelete(cfg)
     FileAppend(txt, cfg, "UTF-8-RAW")      ; 不能带 BOM：serve 用 json 解析这个文件
     return Q(PY) . " -X utf8 " . Q(ServePy()) . " --engine strata --config " . Q(cfg)
@@ -2902,7 +2941,12 @@ SetFields(o) {
     global tempE, toppE, topkE, minpE, prespenE, reppenE, dryE
     o := Normalize(o)
     ctxE.Value := String(o.ctx)
-    kvD.Text := InList(o.kv, KV_LIST, "k8v4")
+    ; KV 档位随引擎变（poly 只有 nvfp4/q8_0/fp16）：列表先对齐，再设值，否则 DropDownList 报 Invalid value
+    kvList := KvListFor(EffectiveEngine(o))
+    kvD.Delete()                             ; v2 的 DropDownList 没有 Items 属性：重建列表最稳
+    for x in kvList
+        kvD.Add([x])
+    kvD.Text := InList(o.kv, kvList, kvList[1])
     resE.Value := String(o.resident)
     ; 界面值：mtp=off -> off；否则按 mtp_cpu_moe 决定 cpu / gpu
     RefreshMtpList(mtpD, o.mode)
@@ -2938,6 +2982,21 @@ SetFields(o) {
     reppenE.Value := String(o.repetition_penalty)
     rShort.Value := (o.mode = "long" ? 0 : 1)
     rLong.Value := (o.mode = "long" ? 1 : 0)
+    global gCurModel
+    if (Prop(o, "native", "") != "")
+        gCurModel := Prop(o, "native", "")   ; 只在真有模型路径时更新（别被不含 native 的 SetFields 清空）
+    ; 兼容 INI 键名大小写：从控件再确认一次
+    eng := EffectiveEngine(o)              ; o 带 native：引擎判定在这里最可靠
+    ApplyEngineUi(eng)
+    if (IsSet(bndT) && IsObject(bndT)) {
+        if (eng = "poly")
+            bndT.Text := BoundsLabel() . PolyBoundaryText(PolyModelName({native: CurModelPath()}))
+        else {
+            bad := BoundaryExceeded(o)
+            bndT.SetFont("s9 " . (bad ? "cC00000" : "c006400"))
+            bndT.Text := BoundsLabel() . BoundaryText(o)
+        }
+    }
 }
 
 ; 切模式的纯合并逻辑（抽出来是为了能自检）：
@@ -3015,26 +3074,12 @@ KvListFor(eng) {                         ; poly 的 KV 档位与 0.1.43 完全�
     return (eng = "poly") ? POLY_KV_LIST : KV_LIST
 }
 
-ApplyEngineUi(eng) {                     ; 引擎相关的控件状态（poly 不需要 mtp/draft/reserve 调参）
-    global
+ApplyEngineUi(eng) {                     ; 引擎相关的控件状态（poly 不调 mtp/draft，reserve 锁引擎下限）
+    global gAppliedEngine
+    gAppliedEngine := eng
     if !IsSet(kvD) || !IsObject(kvD)
         return
     isPoly := (eng = "poly")
-    try {
-        want := KvListFor(eng)
-        cur := kvD.Text
-        if (cur = "" || !HasVal(want, cur)) {
-            kvD.Delete()
-            for x in want
-                kvD.Add([x])
-            kvD.Text := want[1]
-        } else if (kvD.Items.Length != want.Length) {
-            kvD.Delete()
-            for x in want
-                kvD.Add([x])
-            kvD.Text := cur
-        }
-    }
     for ctl, on in [[Prop2("mtpD"), !isPoly], [Prop2("draftD"), !isPoly]] {
         if IsObject(ctl)
             try ctl.Enabled := on
@@ -3042,6 +3087,8 @@ ApplyEngineUi(eng) {                     ; 引擎相关的控件状态（poly �
     if (isPoly && IsSet(resvE) && IsObject(resvE))
         resvE.Text := "256"              ; 引擎下限，poly 更低会被拒
     if (isPoly && IsSet(mtpD) && IsObject(mtpD))
+        try mtpD.Text := "off"           ; poly 没有 MTP：显示 off，不要留着 Qwen3.6 的 cpu/gpu
+    if (isPoly)
         SetStatusText(Bi("poly 引擎（Qwen4）：KV 只能用 nvfp4/q8_0/fp16；草稿由 --window 8 自动，"
             . "mtp/draft 不适用（DFlash2 在 4 GB 装不下）",
             "poly engine (Qwen4): KV is nvfp4/q8_0/fp16 only; drafting is --window 8, "
@@ -3311,15 +3358,25 @@ RefreshBoundsLine() {
     }
 }
 
+RefreshBounds() {                       ; 更新派生行（边界/链接）；出错写日志，别静默
+    try UpdateDerived()
+    catch as e
+        Notify("error", "边界行刷新失败: " . e.Message)
+}
+
 UpdateDerived() {
     global bndT, g, gLinks, gMonitorOn
     if !IsSet(bndT) || !IsObject(bndT)
         return
     o := CollectFields()
+    global gAppliedEngine
+    eng := EffectiveEngine(o)                   ; EffectiveEngine 会兜底读 GGUF 输入框
+    global gCurModel
+    pts := PolyCapacityInfo(CurModelPath())
     if (o.ctx > 0 && o.resident >= 0) {
-        if (EffectiveEngine(o) = "poly") {
+        if (IsObject(pts) || eng = "poly") {
             bndT.SetFont("s9 c006400")
-            bndT.Text := BoundsLabel() . PolyBoundaryText(Prop(o, "native", ""))
+            bndT.Text := BoundsLabel() . PolyBoundaryText(PolyModelName({native: CurModelPath()}))
         } else {
             bad := BoundaryExceeded(o)
             bndT.SetFont("s9 " . (bad ? "cC00000" : "c006400"))
@@ -3439,6 +3496,7 @@ RefreshStatus() {
     if gRebuilding
         return                                 ; 窗口正在重建：控件已经销毁，别碰
     o := CollectFields()
+    RefreshBounds()                            ; 边界行随引擎/模型变化，定时器也刷一次
     st := QueryStatus(o.port > 0 ? o.port : 1339)
     sl := StateLine(st)
     st1.SetFont("s9 Bold c" . sl.color)
@@ -4178,6 +4236,14 @@ Selftest() {
         PolyParsePoints('{"points": {"32768": {"mode": "short", "ctx": 32768, "slots": 39, "decode_tok_s": 47.59},'
             . ' "81920": {"mode": "long", "ctx": 81920, "slots": 22, "decode_tok_s": 42.75}}}')[1].slots = 39)
     SelfCheck("poly 容量文件解析：空/坏文件返回 0", PolyParsePoints("") = 0)
+    ; 引擎判定与容量显示的联动（不依赖界面控件）
+    global gCurModel
+    savedModel := gCurModel
+    gCurModel := "E:\\models\\Qwen4-35B-A3B-GGUF\\Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf"
+    SelfCheck("gCurModel 生效：EffectiveEngine({}) 判成 poly", EffectiveEngine({}) = "poly")
+    SelfCheck("poly 边界文本：读到实测点（含 32768 与 47.6）",
+        InStr(PolyBoundaryText(PolyModelName({})), "32768") > 0)
+    gCurModel := savedModel
     SelfCheck("poly 模型名：去掉 .gguf 与分片后缀",
         PolyModelName({native: "E:\\m\\Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf"}) = "Qwen4-35B-A3B-UD-IQ3_S")
     SelfCheck("poly 配置 JSON 带 log 字段",
