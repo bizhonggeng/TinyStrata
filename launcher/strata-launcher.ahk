@@ -58,7 +58,7 @@ global GUARD_LOG := ""
 global TPL_DIR  := ""
 global gLocated := false  ; Locate() 有没有真的找到 strata.exe
 global gLocateHow := ""   ; 从哪个目录找到的（状态行要显示）
-global APP_VER := "0.1.7"       ; 与 Release tag 对齐
+global APP_VER := "0.1.8"       ; 与 Release tag 对齐
 global PROJ_URL := "https://github.com/bizhonggeng/TinyStrata"
 global UPSTREAM_URL := "https://github.com/Niko1221/Strata"
 global MODEL_URL := "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF"       ; 启动器版本（与 Release tag 对齐）
@@ -1826,9 +1826,12 @@ BuildArgs(o, addCheck) {
 ; --basinkv 与 --kv 互斥（引擎会拒绝）；DFlash2 在 4 GB 装不下（0.74 GiB 体 + 1.0 GiB 头）。
 
 PolyArgs(o) {
+    rawCtx := Prop(o, "ctx", 0)              ; Normalize 之后 ctx 会被填成 20480，必须先取值
     o := Normalize(o)
     mode := Prop(o, "mode", "short")
-    ctx := Prop(o, "polyCtx", mode = "long" ? 81920 : 32768)   ; 不吃 Normalize 的 ctx 默认值
+    ctx := rawCtx                            ; 界面里填的 ctx 优先（用户改成 120k 就传 120k）
+    if (ctx <= 0)
+        ctx := Prop(o, "polyCtx", mode = "long" ? 81920 : 32768)
     model := Prop(o, "model", Prop(o, "native", ""))
     a := ["--model", model, "--max-context", String(ctx), "--vram-reserve-mib", "256",
           "--ple-direct", "--ram-experts-mib", String(Prop(o, "ramExperts", 11264)), "--window", "8"]
@@ -1849,7 +1852,7 @@ PolyArgs(o) {
 
 PolyModePreset(mode) {                  ; poly 的两档预置（不改 Qwen3.6 的 ModePreset）
     long := (mode = "long")
-    return {mode: long ? "long" : "short", polyCtx: long ? 81920 : 32768, basinkvResident: 512,
+    return {mode: long ? "long" : "short", ctx: long ? 81920 : 32768, polyCtx: long ? 81920 : 32768, basinkvResident: 512,
             ramExperts: 11264, vision: "off", modelName: "Qwen4-35B-A3B-UD-IQ3_S",
             title: long ? "Strata POLY LONG - Qwen4-35B-A3B (81920 ctx, BasinKV 512)"
                         : "Strata POLY SHORT - Qwen4-35B-A3B (32768 ctx, nvfp4)"}
@@ -4306,6 +4309,8 @@ Selftest() {
     ; poly 预置两档 + 引擎定位
     pps := PolyModePreset("short"), ppl := PolyModePreset("long")
     SelfCheck("poly 预置：短 32768 / 长 81920", pps.polyCtx = 32768 && ppl.polyCtx = 81920)
+    SelfCheck("poly：界面 ctx 覆盖预设（120k 传 120000）",
+        InStr(ArgsToStr(PolyArgs({mode: "long", ctx: 120000, model: "m.gguf"})), '--max-context "120000"') > 0)
     SelfCheck("poly 预置：短参数含 nvfp4 与 32768",
         InStr(ArgsToStr(PolyArgs(pps)), '--kv "nvfp4"') > 0 && InStr(ArgsToStr(PolyArgs(pps)), '"32768"') > 0)
     SelfCheck("poly 预置：长参数含 basinkv 且无 --kv",
